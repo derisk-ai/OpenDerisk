@@ -35,9 +35,11 @@ class BearerAuthBackend(AuthenticationBackend):
         self.valid_tokens = valid_tokens
 
     async def authenticate(self, request):
+        # An empty token set must fail closed. Treating anonymous callers as
+        # authenticated exposes the gateway whenever it is bound to a network
+        # interface without an explicit token configuration.
         if not self.valid_tokens:
-            # Return authentication credentials and user object
-            return AuthCredentials(["authenticated"]), SimpleUser("anonymous")
+            return None
 
         if "Authorization" not in request.headers:
             return None
@@ -733,6 +735,8 @@ class MCPGateway:
 
         @app.post(self.settings.message_path)
         async def handle_post_message(request: Request):
+            if not request.user.is_authenticated:
+                return Response("Unauthorized", status_code=401)
             return await sse.handle_post_message(
                 request.scope,
                 request.receive,
@@ -764,13 +768,23 @@ class MCPGateway:
                     self.gateway_mcp._mcp_server.create_initialization_options(),
                 )
 
+        async def handle_post_message(scope, receive, send):
+            # AuthenticationMiddleware stores the resolved user on the ASGI
+            # scope. Check it here because the mounted SSE message app does not
+            # otherwise enforce authentication.
+            user = scope.get("user")
+            if user is None or not user.is_authenticated:
+                await Response("Unauthorized", status_code=401)(scope, receive, send)
+                return
+            await sse.handle_post_message(scope, receive, send)
+
         # Create Starlette application with SSE and WebSocket routes
         app = Starlette(
             debug=self.settings.debug,
             routes=[
                 # Original SSE route
                 Route(self.settings.sse_path, endpoint=handle_sse),
-                Mount(self.settings.message_path, app=sse.handle_post_message),
+                Mount(self.settings.message_path, app=handle_post_message),
                 # Add WebSocket route for MCP server registration
                 WebSocketRoute("/register", endpoint=self.handle_websocket),
             ],
@@ -820,8 +834,8 @@ class MCPGateway:
 
 
 class McpserverParam(BaseModel):
-    host: str = Field(default="0.0.0.0",
-                      description="Host address to bind (default: '0.0.0.0'), You can set '::' for both IPv6 and IPv4", )
+    host: str = Field(default="127.0.0.1",
+                      description="Host address to bind (default: '127.0.0.1'), You can set '::' for both IPv6 and IPv4", )
     port: int = Field(default=8765, description="Port to bind (default: 8765)", )
     debug: bool = Field(default=True, description="Enable debug mode (default: True", )
     log_level: str = Field(default="INFO", description="Logging level (default: INFO)", )
@@ -864,8 +878,12 @@ def run_mcp_port(app: FastAPI, args: McpserverParam):
     auth_tokens.extend(env_tokens)
 
     if not auth_tokens:
+        if args.host not in {"127.0.0.1", "localhost", "::1"}:
+            raise ValueError(
+                "MCP gateway authentication tokens are required when binding to a non-loopback host"
+            )
         logger.warning(
-            "Warning: No authentication tokens provided. Gateway will accept any token!"
+            "No authentication tokens provided; gateway will reject all requests"
         )
 
     # Create the MCP gateway
